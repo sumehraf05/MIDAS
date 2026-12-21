@@ -1,0 +1,23 @@
+# MIDAS runtime environment.
+#
+#   conda env create -f environment.yml
+#   conda activate midas
+#
+# XDS itself is not a conda package and must be installed separately from
+# https://xds.mr.mpg.de -- see the Requirements section of README.md.
+#
+# torch and torchvision are only needed for the optional CNN quality scoring.
+# The pipeline runs without them; remove those two lines for a lighter install.
+name: midas
+channels:
+  - conda-forge
+  - pytorch
+dependencies:
+  - python>=3.9
+  - numpy
+  - pyyaml
+  - fabio
+  - watchdog
+  - pytorch
+  - torchvision
+  - pytest
