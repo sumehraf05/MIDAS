@@ -78,14 +78,73 @@ import concurrent.futures
 from pathlib import Path
 from collections import defaultdict
 
-import fabio
+from typing import Optional
 
-from microed_cnn import (
-    load_cnn_model,
-    predict_unit_cell,
-    compare_xds_and_cnn,
-    CNNPrediction,
-)
+# ---------------------------------------------------------------------------
+# Optional dependencies
+#
+# fabio (image header reading) and microed_cnn (torch-based CNN quality
+# scoring) are both optional at import time. The CNN is an auxiliary quality
+# signal and the pipeline runs without it, so a missing torch install should
+# degrade gracefully rather than crash before the first dataset is read.
+# fabio is only needed to read detector distance/wavelength from image
+# headers; without it those values come from the instrument config instead.
+# ---------------------------------------------------------------------------
+try:
+    import fabio
+    FABIO_AVAILABLE = True
+except ImportError:                                      # pragma: no cover
+    fabio = None
+    FABIO_AVAILABLE = False
+
+try:
+    from microed_cnn import (
+        load_cnn_model,
+        predict_unit_cell,
+        compare_xds_and_cnn,
+        CNNPrediction,
+    )
+    CNN_AVAILABLE = True
+except ImportError as _cnn_import_error:                  # pragma: no cover
+    CNN_AVAILABLE = False
+
+    from dataclasses import dataclass, field
+
+    _CNN_PARAM_NAMES = ("a", "b", "c", "alpha", "beta", "gamma")
+    _CNN_UNAVAILABLE_REASON = (
+        f"CNN unavailable ({_cnn_import_error}). Install torch and "
+        "torchvision to enable CNN quality scoring."
+    )
+
+    @dataclass
+    class CNNPrediction:
+        """Stand-in used when torch/torchvision are not installed.
+
+        Mirrors the real CNNPrediction's interface so every call site in this
+        module works unchanged, but is_valid() is always False.
+        """
+        params: dict = field(
+            default_factory=lambda: {k: "n/a" for k in _CNN_PARAM_NAMES}
+        )
+        quality_score: Optional[float] = None
+        disagreement: bool = False
+        flag_reason: str = _CNN_UNAVAILABLE_REASON
+
+        def is_valid(self) -> bool:
+            return False
+
+    def load_cnn_model(*_args, **_kwargs):
+        """No-op stand-in: no model can be loaded without torch."""
+        return None
+
+    def predict_unit_cell(*_args, **_kwargs) -> "CNNPrediction":
+        """No-op stand-in: always returns an invalid prediction."""
+        return CNNPrediction()
+
+    def compare_xds_and_cnn(_xds_params, cnn_prediction, **_kwargs):
+        """No-op stand-in: nothing to compare against."""
+        return cnn_prediction
+
 from instrument_config import load_config
 
 logging.basicConfig(
@@ -689,6 +748,148 @@ def check_images_accessible(root_path: Path, img_files: list) -> bool:
 # Week 6 Task 3 -- Log-file parsers
 # ===========================================================================
 
+# ===========================================================================
+# Shared parsing of the "statistics of unique reflections" table
+#
+# CORRECT.LP and XSCALE.LP both end with the same merged-statistics table.
+# Its column order is fixed by XDS for the first ten fields:
+#
+#     0  resolution limit (or the literal word "total" on the summary row)
+#     1  number of observed reflections
+#     2  number of unique reflections
+#     3  number of possible reflections
+#     4  completeness of data            (%)
+#     5  R-FACTOR observed               (%)
+#     6  R-FACTOR expected               (%)
+#     7  compared
+#     8  I/SIGMA
+#     9  R-meas                          (%)
+#
+# Column 10 is CC(1/2) in current XDS and Rmrgd-F in older versions, so it is
+# only read when the table header actually names CC(1/2). Columns beyond that
+# (Anomal Corr, SigAno, Nano) appear only when Friedel's law is broken and are
+# not used here.
+#
+# Reading these by fixed, header-verified position replaces the earlier
+# approach of scanning several candidate indices for a "plausible-looking"
+# number, which silently picked R-FACTOR expected as R-meas, R-meas as
+# I/SIGMA, and SigAno as CC(1/2).
+# ===========================================================================
+
+_STATS_HEADER_RE = re.compile(
+    r"COMPLETENESS.*?R-FACTOR.*?COMPARED.*?I/SIGMA", re.IGNORECASE | re.DOTALL
+)
+_CC_HALF_HEADER_RE = re.compile(r"CC\(1/2\)", re.IGNORECASE)
+
+# A data row: resolution (or "total"), then three integer counts.
+_STATS_ROW_RE = re.compile(
+    r"^\s*(total|[\d.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s", re.IGNORECASE
+)
+
+_STATS_MIN_TOKENS = 10   # through R-meas
+
+
+def _clean_stat(token):
+    """
+    Convert one table cell to a float.
+
+    Strips the trailing '%' that newer XDS writes and the '*' that marks a
+    statistically significant CC(1/2). Returns None for XDS's -99.9
+    'not available' sentinel and for anything unparseable.
+    """
+    if token is None:
+        return None
+    s = str(token).strip().strip("*%").strip()
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        return None
+    return None if v <= -99.0 else v
+
+
+def _parse_stats_row(tokens: list, has_cc_half: bool) -> dict:
+    """
+    Map one tokenised table row onto named statistics.
+
+    Units follow the conventions the rest of the pipeline expects:
+      completeness  percent (0-100)
+      r_observed / r_expected / rmeas   fraction (0-1)
+      isigi         as reported
+      cc_half       fraction (0-1)
+    """
+    def pct_as_fraction(idx):
+        v = _clean_stat(tokens[idx]) if len(tokens) > idx else None
+        return v / 100.0 if v is not None else None
+
+    row = {
+        "n_obs":        int(tokens[1]) if len(tokens) > 1 and tokens[1].isdigit() else None,
+        "n_uniq":       int(tokens[2]) if len(tokens) > 2 and tokens[2].isdigit() else None,
+        "n_poss":       int(tokens[3]) if len(tokens) > 3 and tokens[3].isdigit() else None,
+        "completeness": _clean_stat(tokens[4]) if len(tokens) > 4 else None,
+        "r_observed":   pct_as_fraction(5),
+        "r_expected":   pct_as_fraction(6),
+        "isigi":        _clean_stat(tokens[8]) if len(tokens) > 8 else None,
+        "rmeas":        pct_as_fraction(9),
+        "cc_half":      None,
+    }
+
+    if has_cc_half and len(tokens) > 10:
+        cc = _clean_stat(tokens[10])
+        if cc is not None:
+            # XDS reports CC(1/2) as a percentage; tolerate a 0-1 value too.
+            row["cc_half"] = cc / 100.0 if cc > 1.0 else cc
+
+    return row
+
+
+def parse_stats_table(text: str) -> tuple:
+    """
+    Parse the merged-statistics table out of CORRECT.LP or XSCALE.LP text.
+
+    Returns (overall, shells):
+      overall : dict of statistics from the final 'total' row, or {} if absent
+      shells  : list of (resolution, stats_dict) sorted by resolution
+                ascending, so shells[0] is the highest-resolution shell
+
+    Both files may contain more than one such table (CORRECT.LP writes an
+    unaveraged table first); the LAST 'total' row is the merged result and is
+    the one returned.
+    """
+    has_cc_half = bool(_CC_HALF_HEADER_RE.search(text))
+    in_table = False
+
+    overall = {}
+    shells = []
+
+    for line in text.splitlines():
+        if _STATS_HEADER_RE.search(line):
+            in_table = True
+            continue
+
+        m = _STATS_ROW_RE.match(line)
+        if not m:
+            continue
+
+        tokens = line.split()
+        if len(tokens) < _STATS_MIN_TOKENS:
+            # Short 'total' lines belong to the per-dataset R-factor tables.
+            continue
+
+        stats = _parse_stats_row(tokens, has_cc_half)
+
+        if m.group(1).lower() == "total":
+            # Keep the last total row encountered (the merged summary).
+            overall = stats
+            in_table = False
+        else:
+            d = safe_float(m.group(1))
+            if d is not None and 0.1 <= d <= 100.0:
+                shells.append((d, stats))
+
+    shells.sort(key=lambda item: item[0])
+    return overall, shells
+
+
 def parse_idxref(root: Path) -> dict:
     """Parse IDXREF.LP for indexing statistics."""
     result = {
@@ -784,191 +985,61 @@ def parse_correct_lp(root: Path) -> dict:
         result["a"], result["b"], result["c"] = m.group(1), m.group(2), m.group(3)
         result["alpha"], result["beta"], result["gamma"] = m.group(4), m.group(5), m.group(6)
 
-    def clean_val(s):
-        """Strip % sign and return float, or None if -99.9 or unparseable."""
-        if s is None:
-            return None
-        s = str(s).strip().rstrip("%").strip()
-        try:
-            v = float(s)
-            return None if v <= -99.0 else v
-        except (ValueError, TypeError):
-            return None
+    overall, shells = parse_stats_table(text)
 
-    # --- Statistics table ---
-    # Parse every 'total' line -- XDS CORRECT writes multiple intermediate
-    # totals; we take the LAST one which is the final result.
-    #
-    # Supported formats:
-    #   total  n_obs  n_uniq  n_poss  comp%  rsym%  rmeas%  ?  isigi  ?  cc  ...
-    #   total  n_obs  n_uniq  mult    comp   isigi  rsym    rmeas  ranom  cc
-    #
-    # We try multiple column mappings and take the one that gives valid values.
+    if overall:
+        result["completeness_overall"] = overall["completeness"]
+        result["rmeas_overall"]        = overall["rmeas"]
+        result["isigi_overall"]        = overall["isigi"]
+        result["cc_half_overall"]      = overall["cc_half"]
 
-    total_lines = [
-        line.strip()
-        for line in text.splitlines()
-        if re.match(r"^\s*total\s+\d", line, re.IGNORECASE)
-    ]
+    if shells:
+        # shells is sorted ascending, so the first entry is the highest
+        # resolution shell and the last is the lowest.
+        result["resolution_high"] = shells[0][0]
+        result["resolution_low"]  = shells[-1][0]
 
-    if total_lines:
-        last_total = total_lines[-1]
-        # Tokenise, stripping % signs from each token
-        tokens = [t.rstrip("%") for t in last_total.split()]
-        # tokens[0] = "total"
-        # Try to extract n_uniq, completeness, isigi, rmeas, cc_half
-        # by finding which tokens are plausible values for each field.
-        try:
-            n_uniq = int(tokens[2]) if len(tokens) > 2 else None
-
-            # Completeness: first token after n fields that looks like a %
-            # In the new format: tokens[4] = completeness%
-            # In the old format: tokens[4] = completeness (no %)
-            comp = None
-            for i in [4, 5, 6]:
-                if i < len(tokens):
-                    v = clean_val(tokens[i])
-                    if v is not None and 0 <= v <= 100:
-                        comp = v
-                        break
-
-            # Rmeas: look for a reasonable Rmeas value (usually 5-200%)
-            rmeas = None
-            # In new format: tokens[6] or tokens[5] is Rmeas%
-            for i in [6, 5, 7]:
-                if i < len(tokens):
-                    v = clean_val(tokens[i])
-                    if v is not None and 0 < v < 500:
-                        rmeas = v / 100.0  # convert % to fraction
-                        break
-
-            # I/sigma: usually a small positive number (0-100)
-            isigi = None
-            for i in [10, 9, 8, 11]:
-                if i < len(tokens):
-                    v = clean_val(tokens[i])
-                    if v is not None and -5 <= v <= 200:
-                        isigi = v
-                        break
-
-            # CC1/2: usually 0-100 or 0-1
-            cc_half = None
-            for i in [12, 13, 11, 10]:
-                if i < len(tokens):
-                    v = clean_val(tokens[i])
-                    if v is not None and 0 <= v <= 100:
-                        cc_half = v / 100.0 if v > 1.0 else v
-                        break
-
-            result["completeness_overall"] = comp
-            result["rmeas_overall"]        = rmeas
-            result["isigi_overall"]        = isigi
-            result["cc_half_overall"]      = cc_half
-
-        except (IndexError, ValueError):
-            pass
-
-    # --- Shell rows for hi-resolution stats ---
-    # Match lines starting with a resolution value (d in Angstroms)
-    shell_lines = []
-    for line in text.splitlines():
-        m = re.match(r"^\s*([\d.]+)\s+([\d]+)\s+([\d]+)\s+", line)
-        if m:
-            d = safe_float(m.group(1))
-            if d is not None and 0.5 <= d <= 50.0:
-                tokens = [t.rstrip("%") for t in line.split()]
-                shell_lines.append((d, tokens))
-
-    if shell_lines:
-        # Sort by d-spacing; smallest d = highest resolution
-        shell_lines.sort(key=lambda x: x[0])
-        result["resolution_high"] = shell_lines[0][0]
-        result["resolution_low"]  = shell_lines[-1][0]
-
-        # Use the highest-resolution shell for hi stats
-        hi_d, hi_tokens = shell_lines[0]
-        try:
-            comp_hi = None
-            for i in [4, 5, 6]:
-                if i < len(hi_tokens):
-                    v = clean_val(hi_tokens[i])
-                    if v is not None and 0 <= v <= 100:
-                        comp_hi = v
-                        break
-            rmeas_hi = None
-            for i in [6, 5, 7]:
-                if i < len(hi_tokens):
-                    v = clean_val(hi_tokens[i])
-                    if v is not None and 0 < v < 500:
-                        rmeas_hi = v / 100.0
-                        break
-            isigi_hi = None
-            for i in [10, 9, 8, 11]:
-                if i < len(hi_tokens):
-                    v = clean_val(hi_tokens[i])
-                    if v is not None and -5 <= v <= 200:
-                        isigi_hi = v
-                        break
-            cc_hi = None
-            for i in [12, 13, 11, 10]:
-                if i < len(hi_tokens):
-                    v = clean_val(hi_tokens[i])
-                    if v is not None and 0 <= v <= 100:
-                        cc_hi = v / 100.0 if v > 1.0 else v
-                        break
-            result["completeness_hi"] = comp_hi
-            result["rmeas_hi"]        = rmeas_hi
-            result["isigi_hi"]        = isigi_hi
-            result["cc_half_hi"]      = cc_hi
-        except (IndexError, ValueError):
-            pass
+        hi_stats = shells[0][1]
+        result["completeness_hi"] = hi_stats["completeness"]
+        result["rmeas_hi"]        = hi_stats["rmeas"]
+        result["isigi_hi"]        = hi_stats["isigi"]
+        result["cc_half_hi"]      = hi_stats["cc_half"]
 
     return result
 
 
 def find_resolution_cutoff(root: Path, isigi_threshold: float = ISIGI_CUTOFF) -> float:
     """
-    Scan the resolution-shell table in CORRECT.LP and return the d-spacing of
-    the highest-resolution shell where <I/sigma> is still >= isigi_threshold.
+    Find the resolution cutoff implied by the I/sigma falloff in CORRECT.LP.
 
-    This gives the automated resolution cutoff for the data (Week 7 task 6).
-    Returns None if CORRECT.LP is missing or no suitable shell is found.
+    Walks the resolution shells from low to high resolution and returns the
+    d-spacing of the last shell whose <I/sigma> is still at or above
+    isigi_threshold, stopping at the first shell that drops below it. That
+    d-spacing is the high-resolution limit worth keeping.
+
+    Returns None if CORRECT.LP is missing, has no shell table, or the very
+    first (lowest-resolution) shell is already below the threshold.
     """
     lp = root / "CORRECT.LP"
     if not lp.exists():
         return None
 
-    text = lp.read_text(errors="replace")
-
-    row_pat = re.compile(
-        r"^\s*([\d.]+)\s+"    # d_limit
-        r"\d+\s+\d+\s+"       # n_obs, n_uniq
-        r"[\d.]+\s+"          # mult
-        r"[\d.]+\s+"          # comp
-        r"([\d.]+)\s+",       # <I/sigI>
-        re.MULTILINE,
-    )
-
-    # Collect (d_limit, isigi) pairs, smallest d first = highest resolution first
-    shells = []
-    for m in row_pat.finditer(text):
-        d     = safe_float(m.group(1))
-        isigi = safe_float(m.group(2))
-        if d is not None and isigi is not None:
-            shells.append((d, isigi))
-
+    _, shells = parse_stats_table(lp.read_text(errors="replace"))
     if not shells:
         return None
 
-    # Sort highest-resolution (smallest d) first
-    shells.sort(key=lambda x: x[0])
-
-    # Walk from low resolution to high resolution; the cutoff is the last shell
-    # where I/sigma is still above the threshold
+    # shells is sorted by d ascending (highest resolution first); reverse it
+    # to walk outward from low resolution to high resolution.
     cutoff = None
-    for d, isigi in reversed(shells):   # reversed = low res to high res
+    for d, stats in reversed(shells):
+        isigi = stats.get("isigi")
+        if isigi is None:
+            continue
         if isigi >= isigi_threshold:
             cutoff = d
+        else:
+            # I/sigma has fallen below the threshold -- stop here rather than
+            # letting a noisy shell further out resurrect the cutoff.
             break
 
     return cutoff
@@ -1103,84 +1174,24 @@ def parse_xscale_lp(run_dir: Path) -> dict:
 
     text = lp.read_text(errors="replace")
 
-    def clean_val(s):
-        """Strip %, * and whitespace. Return float or None if -99.9/invalid."""
-        if s is None:
-            return None
-        s = str(s).strip().rstrip("%").rstrip("*").strip()
-        try:
-            v = float(s)
-            return None if v <= -99.0 else v
-        except (ValueError, TypeError):
-            return None
+    overall, shells = parse_stats_table(text)
 
-    # ---------------------------------------------------------------
-    # Find the MAIN statistics total line.
-    # It has >= 10 tokens and the 4th token (index 4) is completeness%.
-    # Short "total" lines from per-dataset R-factor tables have only 3-4 tokens.
-    # ---------------------------------------------------------------
-    main_total_tokens = None
-    for line in text.splitlines():
-        if not re.match(r"^\s*total\s+\d", line, re.IGNORECASE):
-            continue
-        tokens = [t.rstrip("%").rstrip("*") for t in line.split()]
-        if len(tokens) >= 10:
-            # Verify this looks like the main statistics line:
-            # token[4] should be completeness (0-100)
-            v = clean_val(tokens[4]) if len(tokens) > 4 else None
-            if v is not None and 0 <= v <= 100:
-                main_total_tokens = tokens
-                # Don't break -- take the LAST matching total line
-
-    if main_total_tokens:
-        t = main_total_tokens
-        # Column mapping confirmed from XSCALE.LP inspection:
-        # [0]=total [1]=n_obs [2]=n_uniq [3]=n_poss [4]=comp%
-        # [5]=rsym% [6]=rmeas% [7]=? [8]=isigi [9]=ranom% [10]=cc_half*
-        try:
-            result["n_unique_overall"]     = int(t[2]) if len(t) > 2 else None
-            result["completeness_overall"] = clean_val(t[4]) if len(t) > 4 else None
-            result["rmerge_overall"]       = (clean_val(t[5]) / 100.0
-                                              if len(t) > 5 and clean_val(t[5]) else None)
-            result["rmeas_overall"]        = (clean_val(t[6]) / 100.0
-                                              if len(t) > 6 and clean_val(t[6]) else None)
-            result["isigi_overall"]        = clean_val(t[8])  if len(t) > 8  else None
-            # CC1/2: token[10] is e.g. "96.6*" -- already stripped above
-            cc_val = clean_val(t[10]) if len(t) > 10 else None
-            if cc_val is not None:
-                result["cc_half_overall"] = cc_val / 100.0 if cc_val > 1.0 else cc_val
-        except (IndexError, ValueError, TypeError):
-            pass
-
-    # ---------------------------------------------------------------
-    # Shell rows for highest-resolution statistics
-    # Lines that start with a numeric d-spacing (resolution in Angstroms)
-    # ---------------------------------------------------------------
-    shells = []
-    for line in text.splitlines():
-        m = re.match(r"^\s*([\d.]+)\s+\d+\s+\d+\s+\d+\s+", line)
-        if m:
-            d = safe_float(m.group(1))
-            if d and 0.5 <= d <= 50.0:
-                tokens = [t.rstrip("%").rstrip("*") for t in line.split()]
-                shells.append((d, tokens))
+    if overall:
+        result["n_unique_overall"]     = overall["n_uniq"]
+        result["completeness_overall"] = overall["completeness"]
+        result["rmerge_overall"]       = overall["r_observed"]
+        result["rmeas_overall"]        = overall["rmeas"]
+        result["isigi_overall"]        = overall["isigi"]
+        result["cc_half_overall"]      = overall["cc_half"]
 
     if shells:
-        shells.sort(key=lambda x: x[0])
-        hi_d, hi_tok = shells[0]
+        hi_d, hi_stats = shells[0]
         result["resolution_high"] = hi_d
-        try:
-            result["completeness_hi"] = clean_val(hi_tok[4]) if len(hi_tok) > 4 else None
-            result["rmerge_hi"]  = (clean_val(hi_tok[5]) / 100.0
-                                    if len(hi_tok) > 5 and clean_val(hi_tok[5]) else None)
-            result["rmeas_hi"]   = (clean_val(hi_tok[6]) / 100.0
-                                    if len(hi_tok) > 6 and clean_val(hi_tok[6]) else None)
-            result["isigi_hi"]   = clean_val(hi_tok[8]) if len(hi_tok) > 8 else None
-            cc_hi = clean_val(hi_tok[10]) if len(hi_tok) > 10 else None
-            if cc_hi is not None:
-                result["cc_half_hi"] = cc_hi / 100.0 if cc_hi > 1.0 else cc_hi
-        except (IndexError, ValueError, TypeError):
-            pass
+        result["completeness_hi"] = hi_stats["completeness"]
+        result["rmerge_hi"]       = hi_stats["r_observed"]
+        result["rmeas_hi"]        = hi_stats["rmeas"]
+        result["isigi_hi"]        = hi_stats["isigi"]
+        result["cc_half_hi"]      = hi_stats["cc_half"]
 
     return result
 
@@ -1604,56 +1615,39 @@ _ICE_RINGS = [
 
 def detect_ice_rings(root: Path) -> list:
     """
-    Scan CORRECT.LP shell statistics for anomalously high completeness or
-    Rmeas in shells that correspond to known ice ring d-spacings.
+    Flag resolution shells at known ice-ring d-spacings whose R-meas is far
+    above the rest of the dataset.
 
-    Returns a list of (d_low, d_high) exclusion ranges for detected ice rings.
-    These can be added to XDS.INP as EXCLUDE_RESOLUTION_RANGE lines.
+    Returns a list of (d_high, d_low) exclusion ranges suitable for
+    EXCLUDE_RESOLUTION_RANGE lines in XDS.INP.
     """
     lp = root / "CORRECT.LP"
     if not lp.exists():
         return []
 
-    text = lp.read_text(errors="replace")
+    _, shells = parse_stats_table(lp.read_text(errors="replace"))
 
-    # Parse shell rows: d_limit and Rmeas
-    row_pat = re.compile(
-        r"^\s*([\d.]+)\s+"   # d_limit
-        r"\d+\s+\d+\s+"      # n_obs n_uniq
-        r"[\d.]+\s+"         # mult
-        r"([\d.]+)\s+"       # comp
-        r"[\d.]+\s+"         # isigi
-        r"[\d.]+\s+"         # Rsym
-        r"([\d.]+)",         # Rmeas
-        re.MULTILINE,
-    )
-
-    shells = []
-    for m in row_pat.finditer(text):
-        d     = safe_float(m.group(1))
-        rmeas = safe_float(m.group(3))
-        if d is not None and rmeas is not None:
-            shells.append((d, rmeas))
-
-    if not shells:
+    # Keep only shells that actually reported an R-meas value.
+    measured = [(d, s["rmeas"]) for d, s in shells if s.get("rmeas") is not None]
+    if not measured:
         return []
 
-    # Compute mean Rmeas across all shells as a baseline
-    mean_rmeas = sum(r for _, r in shells) / len(shells)
-    detected   = []
+    mean_rmeas = sum(r for _, r in measured) / len(measured)
+    if mean_rmeas <= 0:
+        return []
 
+    detected = []
     for ice_d, half_width in _ICE_RINGS:
         d_lo = ice_d - half_width
         d_hi = ice_d + half_width
-        # Find shells that fall within this ice ring range
-        ring_shells = [(d, r) for d, r in shells if d_lo <= d <= d_hi]
-        if ring_shells:
-            ring_rmeas = sum(r for _, r in ring_shells) / len(ring_shells)
-            # Flag if Rmeas in this shell is more than 2x the mean
-            if ring_rmeas > 2.0 * mean_rmeas:
-                detected.append((round(d_hi, 3), round(d_lo, 3)))
-                log.info("  Ice ring detected at %.3f A  (Rmeas=%.3f vs mean=%.3f)",
-                         ice_d, ring_rmeas, mean_rmeas)
+        ring_shells = [(d, r) for d, r in measured if d_lo <= d <= d_hi]
+        if not ring_shells:
+            continue
+        ring_rmeas = sum(r for _, r in ring_shells) / len(ring_shells)
+        if ring_rmeas > 2.0 * mean_rmeas:
+            detected.append((round(d_hi, 3), round(d_lo, 3)))
+            log.info("  Ice ring detected at %.3f A  (Rmeas=%.3f vs mean=%.3f)",
+                     ice_d, ring_rmeas, mean_rmeas)
 
     return detected
 
@@ -2110,6 +2104,13 @@ def process_one_dataset(args_tuple):
     # Step 2 -- Header
     first_img = root_path / img_files[0]
     try:
+        if not FABIO_AVAILABLE:
+            raise ImportError(
+                "fabio is not installed, so image headers cannot be read. "
+                "Install it with 'conda install -c conda-forge fabio', or set "
+                "detector_distance and wavelength explicitly in your "
+                "instrument config."
+            )
         header = fabio.open(str(first_img)).header
     except Exception as exc:
         log.error("  Cannot read header: %s -- skipping.", exc)
@@ -2430,6 +2431,9 @@ def main():
     # this script happens to be invoked from. The absolute path is logged
     # so a missing-weights warning is self-diagnosing instead of a mystery.
     cnn_weights_path = (parent_dir / "microed_cnn_weights.pt").resolve()
+    if not CNN_AVAILABLE:
+        log.info("CNN scoring disabled: torch/torchvision not installed. "
+                 "The pipeline runs normally without it.")
     log.info("Looking for CNN weights at: %s", cnn_weights_path)
     cnn_model = load_cnn_model(cnn_weights_path) if cnn_weights_path.exists() else None
     if cnn_model is None and not cnn_weights_path.exists():
