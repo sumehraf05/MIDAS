@@ -1,8 +1,35 @@
 # MIDAS: Micro-Electron Diffraction Integrated Data Automation System
 
+[![tests](https://github.com/sumehraf05/MIDAS/actions/workflows/tests.yml/badge.svg)](https://github.com/sumehraf05/MIDAS/actions/workflows/tests.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An automated pipeline for processing Micro-Electron Diffraction (microED)
-datasets. The workflow completely handles everything from raw image files
-through to an optimally merged final dataset with minimum user intervention.
+datasets. The workflow handles everything from raw image files through to an
+optimally merged final dataset with minimum user intervention.
+
+---
+
+## Results
+
+<!-- TODO: fill in from the acetaminophen run before submission.
+     Replace every figure below with real numbers from a single run, and
+     note the XDS version and instrument used. -->
+
+Benchmarked on an acetaminophen dataset collected at the UCSC Biomolecular
+Cryo-EM Facility (Glacios 200 kV, CETA 16M, 2x2 binning):
+
+| | Manual processing | MIDAS |
+|---|---|---|
+| Crystals collected | _n_ | _n_ |
+| Crystals reaching the final merge | _n_ | _n_ |
+| Completeness | _%_ | _%_ |
+| Resolution | _A_ | _A_ |
+| CC(1/2) | _%_ | _%_ |
+| Rmeas | _%_ | _%_ |
+| Wall-clock time | _h_ | _h_ |
+| Hands-on time | _h_ | _h_ |
+
+The structure solved from the MIDAS-merged `shelx.hkl` refined to R1 = _x_.
 
 ---
  
@@ -41,6 +68,8 @@ https://github.com/sumehraf05/MIDAS
 | `instrument_config.py` | Loader for the instrument config YAML (defaults + overrides) |
 | `instrument_config.yaml` | Per-instrument/per-session parameters (beam centre, gain, etc.) — edit this, not the script |
 | `TUTORIAL.md` | Step-by-step SOP with acetaminophen worked example |
+| `environment.yml` | Conda environment — `conda env create -f environment.yml` |
+| `tests/` | Test suite (no XDS or torch required) |
 | `LICENSE` | MIT License |
  
 ---
@@ -62,10 +91,8 @@ https://docs.conda.io/en/latest/miniconda.html
 ### 3. Create the conda environment
  
 ```bash
-conda create -n xds
-conda activate xds
-conda install -c conda-forge watchdog fabio numpy pyyaml
-conda install -c pytorch pytorch torchvision
+conda env create -f environment.yml
+conda activate midas
 ```
  
 > **Note:** Install `torch` and `torchvision` via conda rather than pip.
@@ -80,7 +107,7 @@ conda install -c pytorch pytorch torchvision
 ### 4. Activate the environment before running
  
 ```bash
-conda activate xds
+conda activate midas
 ```
  
 ### 5. Install XDS
@@ -260,9 +287,19 @@ adapted for single-channel grayscale diffraction images with two outputs:
 raw diffraction images and compares against XDS. Disagreements of more than
 5 Å or 5° flag the dataset for review.
  
-**Quality scoring** — predicts a 0–1 quality score from image features such as
-spot sharpness and signal-to-background ratio. Run `train_cnn.py` after the
-pipeline has processed your data to train the network on your own results.
+**Quality scoring** — predicts a 0–1 quality score directly from the
+diffraction images. Run `train_cnn.py` after the pipeline has processed your
+data to train the network on your own results.
+
+> **Note on what the quality score means.** `train_cnn.py` trains this output
+> against `idxref_fraction` — the fraction of spots XDS managed to index —
+> taken from `cell_parameters_summary.csv`. The network is therefore learning
+> to predict an XDS result from the raw images, not an independent measure of
+> data quality. That makes it useful for one specific thing: estimating
+> whether a crystal is worth processing *before* spending XDS time on it. It
+> is **not** independent evidence that a dataset is good, and the pipeline
+> only falls back to it for ranking when real merged statistics from
+> `CORRECT.LP` are unavailable. Treat the CNN as an experimental feature.
 
 The pipeline looks for the trained weights file (`microed_cnn_weights.pt`)
 inside your data folder — the same folder `train_cnn.py` writes it to — not
@@ -355,7 +392,9 @@ This is normal for individual microED datasets — XSCALE merging builds redunda
 "Looking for CNN weights at: ..." shows the exact path it checked. The
 pipeline still runs without it.
  
-**torch import error:** Make sure torch was installed via conda and not pip:
+**torch import error:** torch and torchvision are optional — the pipeline
+detects a missing install and runs without CNN scoring, logging the reason.
+To enable the CNN, install them via conda rather than pip:
 ```bash
 conda install -c pytorch pytorch torchvision
 ```
@@ -381,6 +420,45 @@ deconvolute multi-lattice data.
  
 ---
  
+## Development
+
+### Running the tests
+
+The test suite covers XDS log parsing, dataset filtering and the frame
+exclusion heuristics against small synthetic `CORRECT.LP`, `XSCALE.LP`,
+`IDXREF.LP` and `INTEGRATE.LP` files in `tests/fixtures/`. It needs neither
+XDS nor torch, so it runs anywhere in a couple of seconds:
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+### A note on statistics parsing
+
+`CORRECT.LP` and `XSCALE.LP` both end with the same merged-statistics table,
+whose column order is fixed by XDS:
+
+| Column | Field |
+|--------|-------|
+| 0 | resolution limit (or `total`) |
+| 1–3 | observed / unique / possible reflections |
+| 4 | completeness of data (%) |
+| 5 | R-FACTOR observed (%) |
+| 6 | R-FACTOR expected (%) |
+| 7 | compared |
+| 8 | I/SIGMA |
+| 9 | R-meas (%) |
+| 10 | CC(1/2) (%) — `Rmrgd-F` in older XDS versions |
+
+Both files are parsed by a single shared helper (`parse_stats_table`) that
+reads these by position after verifying the table header, rather than
+scanning candidate columns for a plausible-looking number. Column 10 is only
+read as CC(1/2) when the header actually names it. `tests/test_stats_parsing.py`
+pins each statistic to its column.
+
+---
+
 ## Citation
  
 If you use MIDAS in your research, please cite:
